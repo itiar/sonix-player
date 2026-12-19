@@ -1141,6 +1141,20 @@ static bool receiver_profile_wanted(void) {
 	return wanted;
 }
 
+// Class of device, major class (bits 8-12): 0x01 a computer, 0x02 a phone.
+#define COD_MAJOR(cod) (((cod) >> 8) & 0x1Fu)
+#define COD_MAJOR_COMPUTER 0x01u
+#define COD_MAJOR_PHONE 0x02u
+
+// Whether a device could be the sender. A device with no A2DP sink can only
+// send; one with a sink is headphones -- unless it is a computer or a phone,
+// which advertise both: Windows lists an A2DP sink of its own, and filed as
+// headphones by that alone a PC would never be asked to stream here.
+static bool could_send(const btstack_device_t *dev) {
+	unsigned major = COD_MAJOR(dev->cod);
+	return !dev->audio_sink || major == COD_MAJOR_COMPUTER || major == COD_MAJOR_PHONE;
+}
+
 static void sink_in_cmdline(pid_t pid, void *user) {
 	char path[64];
 	snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
@@ -1836,6 +1850,33 @@ static void forget_last_device(const char *mac) {
 	config_set("wireless", BT_LAST_DEVICE_KEY, "");
 	config_save();
 	fprintf(stderr, "bluetooth: %s was the last device; nothing to go back to now\n", mac);
+}
+
+// The phone or computer that last streamed TO this device, kept apart from the
+// last headphones above: one is a sink reconnected at power-on, the other a
+// source called back when the receiver page opens, and mixing them would send
+// the power-on reconnect after a phone (which refuses Device1.Connect while the
+// receiver is closed -- "Protocol not available").
+#define BT_LAST_SOURCE_KEY "bt_last_source"
+
+static void remember_last_source(const char *mac) {
+	if (!mac || !mac[0]) {
+		return;
+	}
+	if (strcasecmp(config_get("wireless", BT_LAST_SOURCE_KEY, ""), mac) == 0) {
+		return; // already on file: no write, no card wear
+	}
+	config_set("wireless", BT_LAST_SOURCE_KEY, mac);
+	config_save();
+	fprintf(stderr, "bluetooth: %s is now the sender the receiver calls back\n", mac);
+}
+
+static void forget_last_source(const char *mac) {
+	if (!mac || !mac[0] || strcasecmp(config_get("wireless", BT_LAST_SOURCE_KEY, ""), mac) != 0) {
+		return;
+	}
+	config_set("wireless", BT_LAST_SOURCE_KEY, "");
+	config_save();
 }
 
 // How long the audio profile is given to come up after Connect has returned. On
@@ -3041,20 +3082,98 @@ static void restart_bluealsa(const char *why) {
 // With the receiver just opened: a phone or a computer already linked to this
 // device found no sink here when it connected, so its A2DP stream is asked for
 // now rather than left to the user to reconnect. Headphones are skipped.
+//
+// And when nothing is linked, the sender is CALLED rather than waited for.
+// Waiting does not work with a phone: the phone has no reason to hold a link
+// to a device that, until the page opened, offered no sink -- and if it paired while the receiver was closed, its own SDP cache
+// says this device has none, so it never connects by itself at all. Called
+// from here with ConnectProfile(A2DP source) it does stream, cache or no cache.
+//
+// Who is called: the sender that last streamed here (bt_last_source), then any
+// other paired phone. One at a time, and the first that answers ends it.
+
+// How long one call to a sender that is not linked is given. Shorter than
+// CONNECT_TIMEOUT_MS: that is for headphones being brought up, and this runs
+// inline on the worker against a phone that may simply be out of range.
+#define INVITE_TIMEOUT_MS 8000
+#define INVITE_ATTEMPTS 2
+
+// Whether the call should be given up: the page has closed, or a sender has
+// turned up by itself.
+static bool invite_should_stop(void) {
+	if (!receiver_profile_wanted()) {
+		fprintf(stderr, "bluetooth: the receiver has closed; no more calling senders\n");
+		return true;
+	}
+	char src[BT_MAC_MAX];
+	return btstack_audio_source(src, sizeof(src));
+}
+
+static bool call_sender(const char *mac) {
+	for (int attempt = 0; attempt < INVITE_ATTEMPTS; attempt++) {
+		if (invite_should_stop()) {
+			return true; // not ours to call any more, or already here
+		}
+		fprintf(stderr, "bluetooth: calling %s to stream here%s\n", mac, attempt ? " (again)" : "");
+		if (btstack_connect_a2dp_source(mac, INVITE_TIMEOUT_MS)) {
+			return true;
+		}
+		sleep_ms(1500);
+	}
+	fprintf(stderr, "bluetooth: %s did not answer\n", mac);
+	return false;
+}
+
 static void invite_sources(void) {
+	sleep_ms(800); // the new daemon registers its endpoints after its name
+
 	btstack_device_t devices[BT_MAX_DEVICES];
 	int count = btstack_devices(devices, BT_MAX_DEVICES);
-	bool waited = false;
+	bool invited = false;
 	for (int i = 0; i < count; i++) {
-		if (!devices[i].connected || devices[i].audio_sink) {
+		if (!devices[i].connected || !could_send(&devices[i])) {
 			continue;
-		}
-		if (!waited) {
-			sleep_ms(800); // the new daemon registers its endpoints after its name
-			waited = true;
 		}
 		fprintf(stderr, "bluetooth: asking %s to stream here\n", devices[i].address);
 		btstack_connect_a2dp_source(devices[i].address, CONNECT_TIMEOUT_MS);
+		invited = true;
+	}
+	if (invited || invite_should_stop()) {
+		return;
+	}
+
+	// Nothing linked: call the last sender first.
+	char last[BT_MAC_MAX];
+	snprintf(last, sizeof(last), "%s", config_get("wireless", BT_LAST_SOURCE_KEY, ""));
+	if (last[0]) {
+		for (int i = 0; i < count; i++) {
+			if (devices[i].paired && could_send(&devices[i]) && strcasecmp(devices[i].address, last) == 0) {
+				if (call_sender(last)) {
+					return;
+				}
+				break;
+			}
+		}
+	}
+
+	// Then any other paired phone or computer -- phones first, the likelier
+	// sender. Those two only, by class of device: anything else paired here
+	// (a watch, a game controller) is left alone rather than paged at every
+	// opening of the page. A computer that is asleep or out of range costs a
+	// call that goes unanswered; the page closing ends the calling.
+	unsigned order[2] = {COD_MAJOR_PHONE, COD_MAJOR_COMPUTER};
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < count; i++) {
+			if (!devices[i].paired || COD_MAJOR(devices[i].cod) != order[pass] || strcasecmp(devices[i].address, last) == 0 || sonixlink_bt_is_peer(devices[i].address)) {
+				continue;
+			}
+			if (call_sender(devices[i].address)) {
+				return;
+			}
+			if (invite_should_stop()) {
+				return;
+			}
+		}
 	}
 }
 
@@ -3227,6 +3346,16 @@ static void *bluetooth_worker(void *arg) {
 			}
 		}
 
+		// A sender streaming to the receiver is the one to call back next time.
+		// Written down only when it changes, so this costs a string compare a
+		// round.
+		if (enabled && receiver_profile_wanted()) {
+			char sender[BT_MAC_MAX];
+			if (btstack_audio_source(sender, sizeof(sender))) {
+				remember_last_source(sender);
+			}
+		}
+
 		// Before the job and not only in its own: a rename whose wake-up did
 		// not fit in a full queue still goes out on the next round.
 		apply_renames();
@@ -3286,6 +3415,7 @@ static void *bluetooth_worker(void *arg) {
 				btstack_disconnect(job.mac);
 				set_op(btstack_remove(job.mac) ? BT_OP_OK : BT_OP_FAILED, name);
 				forget_last_device(job.mac);
+				forget_last_source(job.mac);
 				refresh_devices();
 				break;
 
@@ -3303,9 +3433,14 @@ static void *bluetooth_worker(void *arg) {
 
 			case JOB_RECEIVER_PROFILE: {
 				bool want = receiver_profile_wanted();
-				if (process_running("bluealsa") && bluealsa_has_sink() != want) {
-					restart_bluealsa(want ? "receiver open" : "receiver closed");
-					if (want) {
+				if (process_running("bluealsa")) {
+					if (bluealsa_has_sink() != want) {
+						restart_bluealsa(want ? "receiver open" : "receiver closed");
+					}
+					// Whether or not the daemon had to be replaced: a page opened
+					// again within moments of closing finds the sink already up,
+					// and the sender still has to be called.
+					if (want && bluealsa_has_sink()) {
 						invite_sources();
 					}
 				}
