@@ -288,6 +288,17 @@ void bluetooth_receiver_set_codec(const char *codec);
 // volume stops scaling its audio and nothing here scales it either. Call once
 // per PCM: bluealsa sets the property afresh on every new one.
 void bluetooth_receiver_use_soft_volume(void);
+
+// For a sender that is linked with its stream idle: if its own status says
+// playing, sends it a pause and a play, which makes an app that was already
+// playing when it connected (a video in a browser on Windows) open its audio
+// on this device. A sender that says paused is left alone. On the worker.
+void bluetooth_receiver_nudge(void);
+
+// Whether the receiver's last sender has dropped its stream but kept its link:
+// Windows does this about half a second after a pause. The mode stays on for
+// it, and Play brings the stream back. The sender's address in mac_out.
+bool bluetooth_receiver_parked(char *mac_out, int mac_size);
 unsigned bluetooth_receiver_stream_serial(void);
 
 // An AVRCP transport command sent to that device: "Play", "Pause", "Next" or

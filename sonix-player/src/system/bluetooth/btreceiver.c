@@ -537,9 +537,37 @@ static bool session_live(unsigned session) {
 // Waits while the sender is connected with its stream idle: a computer with
 // nothing playing. There is no PCM to open until it starts, and bluez says
 // when it does. True when it has started or gone, false when the mode ended.
+//
+// Once in the wait, after NUDGE_AFTER_MS, the sender is nudged
+// (bluetooth_receiver_nudge): one that says it is playing while sending
+// nothing has an app whose audio is still going where it went before this
+// device connected.
+#define NUDGE_AFTER_MS 2500
+
 static bool wait_while_idle(unsigned session) {
+	uint32_t began = now_ms();
+	bool nudged = false;
 	while (session_live(session)) {
 		if (bluetooth_receiver_sending(NULL) != 0) {
+			return true;
+		}
+		if (!nudged && now_ms() - began >= NUDGE_AFTER_MS) {
+			nudged = true;
+			bluetooth_receiver_nudge();
+		}
+		usleep(SENDER_POLL_MS * 1000);
+	}
+	return false;
+}
+
+// While the sender is parked (bluetooth_receiver_parked): it dropped its
+// stream on a pause and kept its link. The mode stays on, the page says it is
+// waiting for audio, and the stream coming back -- Play on either side -- is
+// the next session. True when the stream is back or the sender has gone, false
+// when the mode ended.
+static bool wait_while_parked(unsigned session) {
+	while (session_live(session)) {
+		if (btreceiver_available() || !bluetooth_receiver_parked(NULL, 0)) {
 			return true;
 		}
 		usleep(SENDER_POLL_MS * 1000);
@@ -664,8 +692,20 @@ static void *capture_worker(void *arg) {
 			break;
 		}
 
-		bool nothing_there =
-			result == SESSION_NO_PCM || !still_there(mac, sizeof(mac), name, sizeof(name));
+		// Asked whatever the session's result: after an open that failed is when
+		// a different device is likeliest to be sending.
+		bool there = still_there(mac, sizeof(mac), name, sizeof(name));
+		if (!there && bluetooth_receiver_parked(NULL, 0)) {
+			fprintf(stderr, "btreceiver: %s dropped its stream and kept its link; waiting for it\n", mac);
+			if (!wait_while_parked(session)) {
+				break;
+			}
+			fprintf(stderr, "btreceiver: %s is %s\n", mac, btreceiver_available() ? "sending again" : "gone");
+			blind = false;
+			guessed = false;
+			continue;
+		}
+		bool nothing_there = result == SESSION_NO_PCM || !there;
 		if (!nothing_there) {
 			blind = false;
 			guessed = false;

@@ -114,10 +114,10 @@ typedef enum {
 	JOB_CONNECT,
 	JOB_DISCONNECT,
 	JOB_FORGET,
-	JOB_CODECS,		  // re-read what the connected sink offers
-	JOB_LDAC_QUALITY, // restart bluealsa so it reads the new --ldac-quality
+	JOB_CODECS,			  // re-read what the connected sink offers
+	JOB_LDAC_QUALITY,	  // restart bluealsa so it reads the new --ldac-quality
 	JOB_RECEIVER_PROFILE, // restart bluealsa with or without the A2DP sink
-	JOB_DISCOVERABLE, // arg_int: 1 visible to everyone, 0 not
+	JOB_DISCOVERABLE,	  // arg_int: 1 visible to everyone, 0 not
 	// The name the adapter answers with. Carried in g_local_name rather than in
 	// the job: a name is longer than `text` holds.
 	JOB_SET_NAME,
@@ -127,6 +127,7 @@ typedef enum {
 	JOB_VOLUME,	   // arg_int: percent, for AVRCP absolute volume
 	JOB_RX_INFO,   // re-read what a device streaming to this one is sending
 	JOB_RX_CODEC,  // text: the codec to move the incoming stream onto
+	JOB_RX_NUDGE,  // a sender says it is playing and sends nothing: pause, play
 	JOB_MEDIA,	   // text: an AVRCP member to send to that device
 } job_type_t;
 
@@ -2755,6 +2756,31 @@ static void resume_after_codec_change(const char *mac) {
 	}
 }
 
+// A sender linked and saying it is playing, with its stream idle: Windows with
+// a video already running when it connects. It routes the app to this device
+// but the app's audio stays where it was opened until it is opened again, and
+// a pause and a play is what opens it again. Sent only to a sender whose own
+// status says playing, so a paused one is not started by this side.
+#define NUDGE_GAP_MS 400
+
+static void do_nudge_sender(void) {
+	char mac[BT_MAC_MAX];
+	if (!btstack_audio_source(mac, sizeof(mac)) || btstack_transport_sending(mac, NULL) != 0) {
+		return; // gone, or already sending
+	}
+	btstack_refresh_media_status(mac);
+	if (!bluetooth_receiver_playing()) {
+		fprintf(stderr, "bluetooth: %s is idle and says it is paused; leaving it\n", mac);
+		return;
+	}
+	fprintf(stderr, "bluetooth: %s says it is playing and sends nothing; pause and play\n", mac);
+	btstack_media_command(mac, "Pause");
+	sleep_ms(NUDGE_GAP_MS);
+	if (!btstack_media_command(mac, "Play")) {
+		fprintf(stderr, "bluetooth: Play was refused by %s\n", mac);
+	}
+}
+
 static void do_set_receiver_codec(const char *codec) {
 	char mac[BT_MAC_MAX];
 	if (!codec || !codec[0] || !btstack_audio_source(mac, sizeof(mac))) {
@@ -2834,9 +2860,17 @@ static void do_read_receiver(void) {
 	pthread_mutex_unlock(&lock);
 }
 
+static void do_resume_parked(void);
+
 static void do_media_command(const char *member) {
 	char mac[BT_MAC_MAX];
-	if (!member || !member[0] || !btstack_audio_source(mac, sizeof(mac))) {
+	if (!member || !member[0]) {
+		return;
+	}
+	if (!btstack_audio_source(mac, sizeof(mac))) {
+		if (strcmp(member, "Play") == 0) {
+			do_resume_parked(); // a sender that dropped its stream on pause
+		}
 		return;
 	}
 	if (!btstack_media_command(mac, member)) {
@@ -2924,6 +2958,12 @@ void bluetooth_receiver_use_soft_volume(void) {
 		btstack_pcm_soft_volume_set(mac, true, true);
 	}
 }
+
+void bluetooth_receiver_nudge(void) {
+	job_t job = {.type = JOB_RX_NUDGE};
+	post_job(&job);
+}
+
 unsigned bluetooth_receiver_stream_serial(void) {
 	pthread_mutex_lock(&lock);
 	unsigned now = g_rx_serial;
@@ -3278,6 +3318,72 @@ static void watchdog_check(void) {
 	fprintf(stderr, "bluetooth: watchdog: stack %s\n", g_bluetoothd_pid != 0 ? "back up" : "did NOT come back");
 }
 
+// ---------------------------------------------------------------------------
+// A sender that dropped its stream but kept its link
+// ---------------------------------------------------------------------------
+
+// Windows closes A2DP about half a second after it is paused, and keeps the
+// link (and AVRCP) up. With no A2DP source the receiver would end the mode, and
+// Play on this device would have nothing to go to. Such a sender is "parked":
+// the mode stays on for it, and Play brings its stream back.
+bool bluetooth_receiver_parked(char *mac_out, int mac_size) {
+	if (mac_out && mac_size) {
+		mac_out[0] = '\0';
+	}
+	if (!receiver_profile_wanted() || btstack_audio_source(NULL, 0)) {
+		return false;
+	}
+	char last[BT_MAC_MAX];
+	snprintf(last, sizeof(last), "%s", config_get("wireless", BT_LAST_SOURCE_KEY, ""));
+	if (!last[0]) {
+		return false;
+	}
+	bool linked = false;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < g_paired_count; i++) {
+		if (strcasecmp(g_paired[i].mac, last) == 0) {
+			linked = g_paired[i].connected;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (linked && mac_out && mac_size) {
+		snprintf(mac_out, (size_t)mac_size, "%s", last);
+	}
+	return linked;
+}
+
+// How long a parked sender is given to bring its stream back by itself after
+// Play, before it is asked for it.
+#define RESUME_SELF_MS 2000
+
+static void do_resume_parked(void) {
+	char mac[BT_MAC_MAX];
+	if (!bluetooth_receiver_parked(mac, sizeof(mac))) {
+		return;
+	}
+	// Play first, over the AVRCP link that is still up: Windows answers it by
+	// opening the stream itself, which is the quickest road back.
+	fprintf(stderr, "bluetooth: %s is parked; sending Play\n", mac);
+	bool played = btstack_media_command(mac, "Play");
+	for (int waited = 0; played && waited < RESUME_SELF_MS; waited += 200) {
+		sleep_ms(200);
+		if (btstack_audio_source(NULL, 0)) {
+			return;
+		}
+	}
+	// Then the stream is asked for from here, and Play sent again once it is
+	// there: a sender that took the first Play with no stream may have started
+	// playing into nothing.
+	fprintf(stderr, "bluetooth: asking %s for its stream back\n", mac);
+	if (btstack_connect_a2dp_source(mac, INVITE_TIMEOUT_MS)) {
+		sleep_ms(400);
+		btstack_media_command(mac, "Play");
+	} else {
+		fprintf(stderr, "bluetooth: %s did not bring its stream back\n", mac);
+	}
+}
+
 static void *bluetooth_worker(void *arg) {
 	(void)arg;
 	thread_be_background("bluetooth");
@@ -3484,6 +3590,10 @@ static void *bluetooth_worker(void *arg) {
 
 			case JOB_RX_INFO:
 				do_read_receiver();
+				break;
+
+			case JOB_RX_NUDGE:
+				do_nudge_sender();
 				break;
 
 			case JOB_RX_CODEC:
