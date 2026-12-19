@@ -265,6 +265,10 @@ int btstack_codecs_dir(const char *address, bool receiving, char out[][BT_CODEC_
 					   size_t selected_size);
 bool btstack_select_codec_dir(const char *address, bool receiving, const char *codec);
 
+// org.bluealsa.PCM1.SoftVolume on one direction's PCM: true makes bluealsa
+// scale the samples by the PCM's Volume, false only passes the level on.
+bool btstack_pcm_soft_volume_set(const char *address, bool receiving, bool on);
+
 // The PCM's volume word, both channels and their mute bits together. Carried
 // whole across a codec change: the new PCM starts at bluealsa's default and
 // nothing resends what the other end had already set.

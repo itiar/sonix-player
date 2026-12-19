@@ -359,6 +359,10 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 	// The PCM is open: whatever the last attempt complained about is over.
 	set_error(NULL);
 
+	// The phone's volume applied here. Each PCM is a new object and bluealsa
+	// sets SoftVolume afresh on each, so it is written per session.
+	bluetooth_receiver_use_soft_volume();
+
 	bool again = false;
 	bool heard = false;
 	int empty = 0;

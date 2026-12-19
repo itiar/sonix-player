@@ -1786,6 +1786,31 @@ bool btstack_select_codec_dir(const char *address, bool receiving, const char *c
 	return ok;
 }
 
+// Whether bluealsa scales the PCM's samples by its Volume itself (true) or only
+// carries the level to the other end over AVRCP (false, "native"). bluealsa
+// runs with --a2dp-volume, native on every A2DP PCM, which is right for
+// headphones and wrong for the receiving side: a phone using AVRCP absolute
+// volume stops scaling its own audio and sends the level here instead, and a
+// native sink PCM records the number and plays at full scale.
+bool btstack_pcm_soft_volume_set(const char *address, bool receiving, bool on) {
+	pthread_mutex_lock(&lock);
+	dbus_conn_t *c = conn;
+	pthread_mutex_unlock(&lock);
+
+	char path[OBJECT_PATH_MAX];
+	if (!c || !pcm_path_dir(address, receiving, path, sizeof(path))) {
+		return false;
+	}
+	dbus_writer_t *w = dbus_call_begin(c, BALSA_SERVICE, path, PROPS_IFACE, "Set", "ssv");
+	dbus_w_string(w, BALSA_PCM_IFACE);
+	dbus_w_string(w, "SoftVolume");
+	dbus_w_variant_bool(w, on);
+	char err[DBUS_NAME_MAX];
+	bool ok = dbus_call_send(c, CALL_MS, err, sizeof(err));
+	fprintf(stderr, "btstack: SoftVolume = %s on %s (%s) -> %s\n", on ? "true" : "false", address, receiving ? "sink" : "source", ok ? "ok" : (err[0] ? err : "no reply"));
+	return ok;
+}
+
 // The PCM's own volume, on either direction's stream.
 //
 // On the receiving side this is the level the sending phone sets over AVRCP and

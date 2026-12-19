@@ -2770,6 +2770,12 @@ void bluetooth_receiver_set_codec(const char *codec) {
 	post_job(&job);
 }
 
+void bluetooth_receiver_use_soft_volume(void) {
+	char mac[BT_MAC_MAX];
+	if (btstack_audio_source(mac, sizeof(mac))) {
+		btstack_pcm_soft_volume_set(mac, true, true);
+	}
+}
 unsigned bluetooth_receiver_stream_serial(void) {
 	pthread_mutex_lock(&lock);
 	unsigned now = g_rx_serial;

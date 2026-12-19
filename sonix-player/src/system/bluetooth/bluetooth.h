@@ -282,6 +282,12 @@ bool bluetooth_receiver_track(bt_track_t *out);
 // Moves the incoming stream onto another of them. The link is renegotiated, so
 // the audio stops for a moment and comes back on the new codec.
 void bluetooth_receiver_set_codec(const char *codec);
+
+// Has bluealsa apply the sender's volume to the incoming stream itself
+// (SoftVolume on the receiving PCM). Without it a phone using AVRCP absolute
+// volume stops scaling its audio and nothing here scales it either. Call once
+// per PCM: bluealsa sets the property afresh on every new one.
+void bluetooth_receiver_use_soft_volume(void);
 unsigned bluetooth_receiver_stream_serial(void);
 
 // An AVRCP transport command sent to that device: "Play", "Pause", "Next" or
