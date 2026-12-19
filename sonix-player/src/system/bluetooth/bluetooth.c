@@ -357,6 +357,19 @@ static bool process_running(const char *name) {
 	return found > 0;
 }
 
+static void first_pid(pid_t pid, void *user) {
+	if (*(pid_t *)user == 0) {
+		*(pid_t *)user = pid;
+	}
+}
+
+// The pid of the live process with this name, 0 when there is none.
+static pid_t process_pid(const char *name) {
+	pid_t pid = 0;
+	for_each_process(name, first_pid, &pid);
+	return pid;
+}
+
 // Kilobytes of resident memory held by the processes with this name. Only for
 // the log line: it is what makes the saving checkable on the device instead of
 // asserted here.
@@ -2420,6 +2433,8 @@ void bluetooth_power_down_stack(void) {
 	fprintf(stderr, "bluetooth: the boot-time stack is down, about %ld KB back\n", freed);
 }
 
+static void watchdog_note_stack(bool up);
+
 static void do_power(bool on, bool deliberate) {
 	if (on) {
 		// The bring-up runs every time, not only when a daemon is missing: after
@@ -2431,12 +2446,14 @@ static void do_power(bool on, bool deliberate) {
 			pthread_mutex_lock(&lock);
 			g_state = BT_STATE_OFF;
 			pthread_mutex_unlock(&lock);
+			watchdog_note_stack(false);
 			return;
 		}
 
 		pthread_mutex_lock(&lock);
 		g_state = BT_STATE_ON;
 		pthread_mutex_unlock(&lock);
+		watchdog_note_stack(true);
 
 		refresh_devices();
 
@@ -2458,6 +2475,7 @@ static void do_power(bool on, bool deliberate) {
 	}
 
 	bring_stack_down(deliberate);
+	watchdog_note_stack(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -3040,6 +3058,107 @@ static void invite_sources(void) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Watchdog
+// ---------------------------------------------------------------------------
+
+// bluetoothd can die under the player: a codec change on a link that goes both
+// ways can take it down. Nothing else notices -- the bus connection is
+// dbus-daemon's and stays up -- so without this the stack sits dead until
+// Bluetooth is switched off and on by hand.
+//
+// The backstop poll compares the running bluetoothd with the one the stack was
+// brought up on. Gone, or a different pid (dbus-daemon can start a fresh one
+// on the next call to org.bluez, with no agent and no bluealsa endpoints
+// registered on it), and the stack is rebuilt the way switching it off and on
+// would, minus the radio: the chip is fine, only the daemons are not.
+//
+// At most WATCHDOG_MAX_RESTARTS in WATCHDOG_WINDOW_MS. A bluetoothd that dies
+// again as soon as it is started is not fixed by starting it a fourth time, and
+// the log says so once instead of looping.
+#define WATCHDOG_MAX_RESTARTS 3
+#define WATCHDOG_WINDOW_MS (10u * 60u * 1000u)
+
+static pid_t g_bluetoothd_pid; // worker only: the bluetoothd the stack is up on, 0 when down
+static int g_watchdog_restarts;
+static uint32_t g_watchdog_window_at;
+static bool g_watchdog_gave_up;
+
+static void watchdog_note_stack(bool up) { g_bluetoothd_pid = up ? process_pid("bluetoothd") : 0; }
+
+static void watchdog_restart_stack(void) {
+	// What bring_stack_down() does, without the calls that need bluetoothd:
+	// it is gone, and a call to org.bluez now is what makes dbus-daemon start
+	// one behind the player's back.
+	char was_playing_on[160];
+	audio_get_output_device(was_playing_on, sizeof(was_playing_on));
+	bool was_on_bluealsa = strncmp(was_playing_on, "bluealsa", 8) == 0;
+
+	pthread_mutex_lock(&lock);
+	g_state = BT_STATE_OFF;
+	g_codec_count = 0;
+	g_codec_selected[0] = '\0';
+	g_a2dp_connected = false;
+	g_a2dp_mac[0] = '\0';
+	g_serial++;
+	pthread_mutex_unlock(&lock);
+
+	apply_output_routing();
+	if (was_on_bluealsa && !audio_suspend_quiesce(1500)) {
+		fprintf(stderr, "bluetooth: watchdog: the device was still busy; stopping bluealsa under it\n");
+	}
+
+	stop_process("bluealsa");
+	btstack_close();
+	stop_process("bluetoothd"); // a replacement dbus-daemon started, if any
+	codec_auto_done[0] = '\0';
+
+	// The same bring-up as switching Bluetooth on: daemons, agent, power, then
+	// the last headphones.
+	do_power(true, false);
+
+	// With the receiver page open, the sender is called back as on opening it.
+	if (g_bluetoothd_pid != 0 && receiver_profile_wanted()) {
+		invite_sources();
+	}
+}
+
+static void watchdog_check(void) {
+	pthread_mutex_lock(&lock);
+	bool up = g_state != BT_STATE_OFF && !g_busy;
+	pthread_mutex_unlock(&lock);
+	if (!up || g_bluetoothd_pid == 0) {
+		return; // off, mid-switch, or never brought up by this player
+	}
+
+	pid_t now = process_pid("bluetoothd");
+	if (now == g_bluetoothd_pid) {
+		return;
+	}
+
+	if ((uint32_t)(now_ms() - g_watchdog_window_at) >= WATCHDOG_WINDOW_MS) {
+		g_watchdog_window_at = now_ms();
+		g_watchdog_restarts = 0;
+		g_watchdog_gave_up = false;
+	}
+	if (g_watchdog_restarts >= WATCHDOG_MAX_RESTARTS) {
+		if (!g_watchdog_gave_up) {
+			g_watchdog_gave_up = true;
+			fprintf(stderr, "bluetooth: watchdog: bluetoothd keeps dying; %d restarts in %u min, not trying again\n", g_watchdog_restarts, WATCHDOG_WINDOW_MS / 60000u);
+		}
+		return;
+	}
+	g_watchdog_restarts++;
+
+	if (now == 0) {
+		fprintf(stderr, "bluetooth: watchdog: bluetoothd (pid %d) is gone; restarting the stack\n", (int)g_bluetoothd_pid);
+	} else {
+		fprintf(stderr, "bluetooth: watchdog: bluetoothd was replaced (pid %d, was %d); restarting the stack\n", (int)now, (int)g_bluetoothd_pid);
+	}
+	watchdog_restart_stack();
+	fprintf(stderr, "bluetooth: watchdog: stack %s\n", g_bluetoothd_pid != 0 ? "back up" : "did NOT come back");
+}
+
 static void *bluetooth_worker(void *arg) {
 	(void)arg;
 	thread_be_background("bluetooth");
@@ -3261,6 +3380,7 @@ static void *bluetooth_worker(void *arg) {
 					btstack_refresh_audio();
 				}
 			}
+			watchdog_check();
 			refresh_devices();
 		}
 	}
