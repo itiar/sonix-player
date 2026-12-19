@@ -191,8 +191,8 @@ static bool g_a2dp_connected; // a bluealsa PCM exists: the only truthful source
 static unsigned g_output_generation; // see bluetooth_output_generation()
 static bool g_bluealsa_restarted;	 // worker only: the next sink is a new daemon's
 
-// Whether bluealsa carries the A2DP sink endpoints: only while the receiver page
-// is open. Under `lock`.
+// Whether bluealsa carries the A2DP sink endpoints, in place of the source ones:
+// only while the receiver page is open. Under `lock`.
 static bool g_receiver_profile;
 static char g_a2dp_mac[BT_MAC_MAX];
 // The rate the stream to the headphones runs at, as bluealsa last said; 0 when
@@ -1085,6 +1085,42 @@ static int codecs_to_ask_for(char out[][BT_CODEC_MAX], int max) {
 	return count;
 }
 
+// The codecs the receiver offers, on top of SBC and AAC.
+//
+// A phone connecting to the receiver picks the best codec the two ends have in
+// common by its own ranking -- LDAC first on a Pixel -- and moving it onto
+// another afterwards is a renegotiation, which Android answers by pausing what
+// it is playing. So the choice is made here, by what is offered: with only aptX
+// HD on top of SBC and AAC, a phone that has aptX HD connects on it straight
+// away, at its highest rate, 48 kHz, and nothing has to change under it.
+//
+// The cost is a phone with LDAC and no aptX HD, which gets AAC. bluealsa is
+// restarted when the receiver closes, so headphones fed by this device keep
+// every codec. A bluealsa built without aptX HD keeps every codec it has.
+#define RECEIVER_CODEC "aptX-HD"
+
+static int receiver_codecs_only(char codecs[][BT_CODEC_MAX], int count) {
+	for (int i = 0; i < count; i++) {
+		if (strcasecmp(codecs[i], RECEIVER_CODEC) == 0) {
+			memmove(codecs[0], codecs[i], BT_CODEC_MAX);
+			return 1;
+		}
+	}
+	fprintf(stderr, "bluetooth: bluealsa has no %s; the receiver offers every codec\n", RECEIVER_CODEC);
+	return count;
+}
+
+// Whether any of the codecs can be sent above 48 kHz. SBC, AAC, aptX and aptX
+// HD cannot; LDAC and anything newer can.
+static bool codecs_reach_96k(char codecs[][BT_CODEC_MAX], int count) {
+	for (int i = 0; i < count; i++) {
+		if (strcasecmp(codecs[i], "aptX") != 0 && strcasecmp(codecs[i], "aptX-HD") != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool receiver_profile_wanted(void) {
 	pthread_mutex_lock(&lock);
 	bool wanted = g_receiver_profile;
@@ -1140,8 +1176,8 @@ static bool ensure_bluealsa(void) {
 	}
 
 	if (!process_running("bluealsa")) {
-		// The source half of A2DP always, the sink half only while the receiver
-		// page is open, as on the stock firmware.
+		// The source half of A2DP, or with the receiver page open the sink half
+		// instead (see below).
 		//
 		// As a source the stream is encoded here and the level goes to the
 		// headphones over AVRCP. As a sink a phone or a computer encodes and this
@@ -1221,17 +1257,35 @@ static bool ensure_bluealsa(void) {
 
 		char codecs[BT_MAX_CODECS][BT_CODEC_MAX];
 		int codec_count = codecs_to_ask_for(codecs, BT_MAX_CODECS);
+		if (want_sink) {
+			codec_count = receiver_codecs_only(codecs, codec_count);
+		}
 
-		char *argv[11 + BT_MAX_CODECS * 2];
+		char *argv[12 + BT_MAX_CODECS * 2];
 		int at = 0;
+		// With the receiver open, the sink half only. The receiver plays on the
+		// jack, so the source half has nothing to do there -- and left in place
+		// it is found: a Linux computer connecting to the receiver brings up
+		// every audio profile the two have in common, both ways, and this device
+		// would take the sender for a pair of headphones and stream back to it
+		// while receiving from it. A codec change on such a two-way link can
+		// take bluetoothd down.
 		argv[at++] = (char *)"bluealsa";
 		argv[at++] = (char *)"-p";
-		argv[at++] = (char *)"a2dp-source";
-		if (want_sink) {
-			argv[at++] = (char *)"-p";
-			argv[at++] = (char *)"a2dp-sink";
+		argv[at++] = (char *)(want_sink ? "a2dp-sink" : "a2dp-source");
+		// With the receiver open and a codec offered that goes above 48 kHz, the
+		// stream is held to 44.1 kHz. LDAC at 96 kHz is more than this one core
+		// decodes in time: the sound breaks up at 96 and is clean at 48 or 44.1.
+		// "Try to" is bluealsa's own wording -- it holds where bluealsa chooses
+		// the configuration, which is the case when the receiver calls the
+		// phone. With only aptX HD offered (RECEIVER_CODEC) nothing reaches 96
+		// and the rate is left alone, so aptX HD comes up at 48.
+		bool force_cd = want_sink && codecs_reach_96k(codecs, codec_count) && bluealsa_knows_option("--a2dp-force-audio-cd");
+		if (force_cd) {
+			argv[at++] = (char *)"--a2dp-force-audio-cd";
+			fprintf(stderr, "bluetooth: receiver held to 44.1 kHz\n");
 		}
-		fprintf(stderr, "bluetooth: bluealsa with the A2DP source%s\n", want_sink ? " and sink" : " only");
+		fprintf(stderr, "bluetooth: bluealsa with the A2DP %s only\n", want_sink ? "sink" : "source");
 		argv[at++] = (char *)"--a2dp-volume";
 		argv[at++] = keepalive;
 		if (rt) {
