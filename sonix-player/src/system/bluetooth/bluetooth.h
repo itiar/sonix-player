@@ -283,6 +283,11 @@ bool bluetooth_receiver_track(bt_track_t *out);
 // the audio stops for a moment and comes back on the new codec.
 void bluetooth_receiver_set_codec(const char *codec);
 
+// The same at a set sample rate (44100 or 48000), for the codecs that rate can
+// be spelled out for: aptX, aptX HD, LDAC. If bluealsa will not take it the
+// codec is asked for again without one, at the rate bluealsa picks.
+void bluetooth_receiver_set_codec_rate(const char *codec, unsigned rate);
+
 // Has bluealsa apply the sender's volume to the incoming stream itself
 // (SoftVolume on the receiving PCM). Without it a phone using AVRCP absolute
 // volume stops scaling its audio and nothing here scales it either. Call once

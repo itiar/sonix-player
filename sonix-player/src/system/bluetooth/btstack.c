@@ -1761,7 +1761,44 @@ bool btstack_bluealsa_version(char *out, size_t size) {
 	return out[0] != '\0';
 }
 
-bool btstack_select_codec_dir(const char *address, bool receiving, const char *codec) {
+// The A2DP configuration blob for one codec at one rate, stereo, laid out as
+// bluealsa's a2dp-codecs.h has it: for a vendor codec the vendor and codec IDs
+// little-endian, then the codec's own bytes. Only the codecs this device is
+// steered to are here; anything else returns 0 and goes without a blob.
+//
+//   aptX     D7 00 00 00 | 01 00 | freq<<4 | mode
+//   aptX HD  D7 00 00 00 | 24 00 | freq<<4 | mode | 00 00 00 00
+//   LDAC     2D 01 00 00 | AA 00 | freq    | mode
+//
+// aptX frequency: 0x1 48 kHz, 0x2 44.1 kHz; channel mode 0x2 stereo.
+// LDAC frequency: 0x10 48 kHz, 0x20 44.1 kHz; channel mode 0x01 stereo.
+static size_t codec_config_blob(const char *codec, unsigned rate, uint8_t *out, size_t size) {
+	if (size < 11 || (rate != 44100 && rate != 48000)) {
+		return 0;
+	}
+	bool k48 = rate == 48000;
+	if (strcasecmp(codec, "aptX") == 0 || strcasecmp(codec, "aptX-HD") == 0) {
+		bool hd = strcasecmp(codec, "aptX-HD") == 0;
+		const uint8_t head[6] = {0xD7, 0x00, 0x00, 0x00, hd ? 0x24 : 0x01, 0x00};
+		memcpy(out, head, sizeof(head));
+		out[6] = (uint8_t)(((k48 ? 0x1u : 0x2u) << 4) | 0x2u);
+		if (!hd) {
+			return 7;
+		}
+		memset(out + 7, 0, 4);
+		return 11;
+	}
+	if (strcasecmp(codec, "LDAC") == 0) {
+		const uint8_t head[6] = {0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00};
+		memcpy(out, head, sizeof(head));
+		out[6] = k48 ? 0x10 : 0x20;
+		out[7] = 0x01;
+		return 8;
+	}
+	return 0;
+}
+
+bool btstack_select_codec_rate(const char *address, bool receiving, const char *codec, unsigned rate) {
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -1771,20 +1808,39 @@ bool btstack_select_codec_dir(const char *address, bool receiving, const char *c
 		return false;
 	}
 
+	uint8_t blob[16];
+	size_t blob_len = rate ? codec_config_blob(codec, rate, blob, sizeof(blob)) : 0;
+
 	dbus_writer_t *w = dbus_call_begin(c, BALSA_SERVICE, path, BALSA_PCM_IFACE, "SelectCodec", "sa{sv}");
 	dbus_w_string(w, codec);
 	dbus_array_t props;
-	dbus_w_array_begin(w, "{sv}", &props); // no properties: bluealsa picks the defaults
+	dbus_w_array_begin(w, "{sv}", &props);
+	if (blob_len) {
+		// The configuration itself, in place of the one bluealsa would choose.
+		dbus_w_dict_variant_begin(w, "Configuration", "ay");
+		dbus_array_t bytes;
+		dbus_w_array_begin(w, "y", &bytes);
+		for (size_t i = 0; i < blob_len; i++) {
+			dbus_w_byte(w, blob[i]);
+		}
+		dbus_w_array_end(w, &bytes);
+	}
+	// With no properties bluealsa picks the defaults.
 	dbus_w_array_end(w, &props);
 
 	char err[DBUS_NAME_MAX];
 	// Renegotiating the codec tears the stream down and builds it again, which
 	// the headphones take a moment to follow.
 	bool ok = dbus_call_send(c, 15000, err, sizeof(err));
-	fprintf(stderr, "btstack: codec %s on %s (%s) -> %s\n", codec, address, receiving ? "sink" : "source",
-			ok ? "ok" : (err[0] ? err : "no reply"));
+	char at[16] = "";
+	if (blob_len) {
+		snprintf(at, sizeof(at), " at %u Hz", rate);
+	}
+	fprintf(stderr, "btstack: codec %s%s on %s (%s) -> %s\n", codec, at, address, receiving ? "sink" : "source", ok ? "ok" : (err[0] ? err : "no reply"));
 	return ok;
 }
+
+bool btstack_select_codec_dir(const char *address, bool receiving, const char *codec) { return btstack_select_codec_rate(address, receiving, codec, 0); }
 
 // Whether bluealsa scales the PCM's samples by its Volume itself (true) or only
 // carries the level to the other end over AVRCP (false, "native"). bluealsa

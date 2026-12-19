@@ -284,6 +284,52 @@ typedef enum {
 	SESSION_NO_PCM, // there is nothing to open right now, which may be temporary
 } session_t;
 
+// A stream above 48 kHz, asked for again. It is more than this one core
+// decodes in time: LDAC breaks up at 96 kHz and is clean at 48.
+//
+// Normally it never comes to this. The receiver offers only codecs that stop at
+// 48 kHz (RECEIVER_CODEC, bluetooth.c), or holds the rest to 44.1 -- but only
+// where bluealsa chooses the configuration, and a phone that chooses it (a
+// codec change made on the phone) can still send 96. For aptX, aptX HD and
+// LDAC the configuration is spelled out at STEER_RATE_HZ; for anything else
+// bluealsa picks.
+//
+// Asked while the stream is playing, since it is only noticed then; the sound
+// is breaking up anyway, and bluetooth.c sends Play if the phone pauses at the
+// change. Twice per visit at most, 15 seconds apart, so a phone that insists
+// gets what it insists on rather than a link renegotiated for ever.
+#define STEER_RATE_HZ 48000
+#define STEER_RATE_TRIES 2
+#define STEER_RATE_GAP_MS 15000
+#define STEER_SETTLE_MS 2500
+
+static bool rate_can_be_set(const char *codec) { return strcasecmp(codec, "aptX") == 0 || strcasecmp(codec, "aptX-HD") == 0 || strcasecmp(codec, "LDAC") == 0; }
+
+static bool steer_rate(unsigned session, unsigned rate, const char *codec) {
+	static unsigned steered_session;
+	static int tries;
+	static uint32_t asked_at;
+	if (steered_session != session) {
+		steered_session = session;
+		tries = 0;
+		asked_at = 0;
+	}
+	if (rate <= 48000 || tries >= STEER_RATE_TRIES) {
+		return false;
+	}
+	uint32_t now = now_ms();
+	if (asked_at != 0 && now - asked_at < STEER_RATE_GAP_MS) {
+		return false;
+	}
+	unsigned target = STEER_RATE_HZ;
+	bool settable = rate_can_be_set(codec);
+	asked_at = now;
+	tries++;
+	fprintf(stderr, "btreceiver: %s at %u Hz is more than this device decodes; asking for %u Hz (try %d of %d)\n", codec, rate, settable ? target : 44100, tries, STEER_RATE_TRIES);
+	bluetooth_receiver_set_codec_rate(codec, settable ? target : 0);
+	return true;
+}
+
 // One session on one PCM. `may_guess` is for the last attempt only: half way
 // through a codec change the fallback numbers would describe the transport that
 // has just been torn down, and an open that succeeded on those would be worse
@@ -365,6 +411,8 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 
 	bool again = false;
 	bool heard = false;
+	bool steer_done = false;
+	uint32_t first_heard = 0;
 	int empty = 0;
 	uint32_t began = now_ms();
 	uint32_t watched = now_ms();
@@ -436,6 +484,19 @@ static session_t capture_session(const char *mac, const char *name, bool may_gue
 		}
 		empty = 0;
 		heard = true;
+
+		// A rate the decoder cannot keep up with, once the stream has run for a
+		// moment; see steer_rate().
+		uint32_t heard_at = now_ms();
+		if (first_heard == 0) {
+			first_heard = heard_at ? heard_at : 1;
+		}
+		if (!steer_done && info.codec[0] && heard_at - first_heard >= STEER_SETTLE_MS) {
+			steer_done = true;
+			if (steer_rate(session, rate, info.codec)) {
+				fprintf(stderr, "btreceiver: renegotiation asked for; playing on until it lands\n");
+			}
+		}
 
 		pthread_mutex_lock(&lock);
 		bool was = sounding();

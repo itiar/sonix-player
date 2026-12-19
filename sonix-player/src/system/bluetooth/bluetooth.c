@@ -2676,7 +2676,27 @@ bool bluetooth_receiver_device(char *mac_out, int mac_size, char *name_out, int 
 // state once bluealsa has settled.
 static void do_read_receiver(void);
 
-static void do_set_receiver_codec(const char *codec) {
+// After a codec change made while the phone was playing: gives it a moment to
+// carry on by itself, and sends Play if it has not. Never sent to a sender that
+// was not streaming when the change began. "Carrying on" is its stream going
+// active again, for the same reason the start is read that way (below).
+#define RESUME_WAIT_MS 2500
+#define RESUME_POLL_MS 250
+
+static void resume_after_codec_change(const char *mac) {
+	for (int waited = 0; waited < RESUME_WAIT_MS; waited += RESUME_POLL_MS) {
+		sleep_ms(RESUME_POLL_MS);
+		if (btstack_transport_sending(mac, NULL) == 1) {
+			return;
+		}
+	}
+	fprintf(stderr, "bluetooth: %s paused at the codec change; sending Play\n", mac);
+	if (!btstack_media_command(mac, "Play")) {
+		fprintf(stderr, "bluetooth: Play was refused by %s\n", mac);
+	}
+}
+
+static void do_set_receiver_codec(const char *codec, unsigned rate) {
 	char mac[BT_MAC_MAX];
 	if (!codec || !codec[0] || !btstack_audio_source(mac, sizeof(mac))) {
 		set_op(BT_OP_FAILED, NULL);
@@ -2692,7 +2712,25 @@ static void do_set_receiver_codec(const char *codec) {
 		volume = -1;
 	}
 
-	bool done = btstack_select_codec_dir(mac, true, codec);
+	// Whether the phone was playing, read before the renegotiation: Android
+	// treats the stream going away under it like headphones being unplugged
+	// and pauses, and a video paused by a codec change made here is this
+	// side's doing to undo.
+	//
+	// Read from the transport -- audio actually flowing -- and not from the
+	// sender's AVRCP status: Windows reports playing and paused in turn while
+	// its stream runs on regardless, so a status read at the wrong moment can
+	// leave a paused computer unresumed.
+	bool was_playing = btstack_transport_sending(mac, NULL) == 1;
+
+	// At the rate asked for when there is one; if bluealsa refuses that
+	// configuration, the codec alone, at whatever rate it picks.
+	bool done = btstack_select_codec_rate(mac, true, codec, rate);
+	if (!done && rate) {
+		fprintf(stderr, "bluetooth: %s at %u Hz was refused; asking for %s alone\n", codec, rate, codec);
+		sleep_ms(300);
+		done = btstack_select_codec_dir(mac, true, codec);
+	}
 	sleep_ms(600);
 
 	if (done && volume >= 0) {
@@ -2702,6 +2740,10 @@ static void do_set_receiver_codec(const char *codec) {
 			sleep_ms(400);
 			btstack_pcm_volume_set(mac, true, volume);
 		}
+	}
+
+	if (done && was_playing) {
+		resume_after_codec_change(mac);
 	}
 
 	do_read_receiver();
@@ -2819,9 +2861,7 @@ void bluetooth_receiver_set_codec(const char *codec) {
 	if (!codec || !codec[0]) {
 		return;
 	}
-	job_t job = {.type = JOB_RX_CODEC};
-	snprintf(job.text, sizeof(job.text), "%s", codec);
-	post_job(&job);
+	bluetooth_receiver_set_codec_rate(codec, 0);
 }
 
 void bluetooth_receiver_use_soft_volume(void) {
@@ -2830,6 +2870,16 @@ void bluetooth_receiver_use_soft_volume(void) {
 		btstack_pcm_soft_volume_set(mac, true, true);
 	}
 }
+
+void bluetooth_receiver_set_codec_rate(const char *codec, unsigned rate) {
+	if (!codec || !codec[0]) {
+		return;
+	}
+	job_t job = {.type = JOB_RX_CODEC, .arg_int = (int)rate};
+	snprintf(job.text, sizeof(job.text), "%s", codec);
+	post_job(&job);
+}
+
 unsigned bluetooth_receiver_stream_serial(void) {
 	pthread_mutex_lock(&lock);
 	unsigned now = g_rx_serial;
@@ -3198,7 +3248,7 @@ static void *bluetooth_worker(void *arg) {
 				break;
 
 			case JOB_RX_CODEC:
-				do_set_receiver_codec(job.text);
+				do_set_receiver_codec(job.text, job.arg_int > 0 ? (unsigned)job.arg_int : 0);
 				break;
 
 			case JOB_MEDIA:

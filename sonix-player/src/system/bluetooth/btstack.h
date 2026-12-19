@@ -265,6 +265,11 @@ int btstack_codecs_dir(const char *address, bool receiving, char out[][BT_CODEC_
 					   size_t selected_size);
 bool btstack_select_codec_dir(const char *address, bool receiving, const char *codec);
 
+// SelectCodec with the configuration spelled out: `rate` 44100 or 48000, in
+// stereo, for aptX, aptX HD and LDAC. Any other codec or rate, or 0, sends no
+// configuration and lets bluealsa choose, exactly as btstack_select_codec_dir.
+bool btstack_select_codec_rate(const char *address, bool receiving, const char *codec, unsigned rate);
+
 // org.bluealsa.PCM1.SoftVolume on one direction's PCM: true makes bluealsa
 // scale the samples by the PCM's Volume, false only passes the level on.
 bool btstack_pcm_soft_volume_set(const char *address, bool receiving, bool on);
