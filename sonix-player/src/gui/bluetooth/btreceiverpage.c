@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "src/gui/shell/confirm.h"
 #include "src/gui/fonts/fonts.h"
@@ -30,6 +31,26 @@ static lv_timer_t *poll_timer;
 static unsigned last_serial = (unsigned)-1;
 static lv_color_t status_normal_color;
 
+// The sender chosen from the devices menu, shown as arriving until it does or
+// until the call has had its time: the call takes seconds, and a page that
+// went blank meanwhile would read as the choice having failed.
+#define CALLING_SHOW_MS 20000
+static char calling_name[BT_NAME_MAX];
+static uint32_t calling_since;
+
+// A chosen device that did not answer, said on the status line for a while.
+// The receiver goes back to the sender it dropped on its own (bluetooth.h).
+#define FAILED_SHOW_MS 5000
+static char failed_name[BT_NAME_MAX];
+static uint32_t failed_since;
+static unsigned failed_seen; // bluetooth_receiver_choice_failed() when last read
+
+// The paired devices when pairing mode began. The first address not in it is
+// the device that has just paired, and the receiver moves to it.
+#define PAIR_SNAPSHOT_MAX 16
+static char pair_snapshot[PAIR_SNAPSHOT_MAX][BT_MAC_MAX];
+static int pair_snapshot_count;
+
 // ---------------------------------------------------------------------------
 
 // "44100" -> "44,1 kHz". The rates that divide evenly lose the decimal: 48 kHz
@@ -44,7 +65,7 @@ static void format_rate(unsigned rate, char *out, size_t size) {
 	}
 }
 
-static void refresh(void) {
+static void refresh_stream(void) {
 	btreceiver_state_t st;
 	btreceiver_get_state(&st);
 
@@ -66,10 +87,10 @@ static void refresh(void) {
 		// has gone, and showing it would read as one that is arriving.
 		char name[BT_NAME_MAX];
 		bool source = bluetooth_receiver_device(NULL, 0, name, sizeof(name));
-		lv_label_set_text(device_label, source ? name : "");
+		bool calling = !source && calling_name[0] && lv_tick_elaps(calling_since) < CALLING_SHOW_MS;
+		lv_label_set_text(device_label, source ? name : calling ? calling_name : "");
 		lv_label_set_text(format_label, "");
-		lv_label_set_text(status_label,
-						  source ? tr("btreceiver_connecting") : tr("btreceiver_no_source_note"));
+		lv_label_set_text(status_label, source || calling ? tr("btreceiver_connecting") : tr("btreceiver_no_source_note"));
 		return;
 	}
 
@@ -111,6 +132,28 @@ static void refresh(void) {
 	lv_label_set_text(status_label, st.streaming ? tr("btreceiver_playing") : tr("btreceiver_waiting"));
 }
 
+// Pairing mode takes the status line over while it runs: it is the one thing
+// the user is waiting on, and it says how long is left.
+static void refresh(void) {
+	refresh_stream();
+	int left = bluetooth_receiver_pairing_left();
+	if (left > 0) {
+		char text[256];
+		snprintf(text, sizeof(text), tr("btreceiver_pairing"), left);
+		lv_obj_set_hidden(title_label, true);
+		lv_obj_set_style_text_color(status_label, status_normal_color, 0);
+		lv_label_set_text(status_label, text);
+		return;
+	}
+	if (failed_name[0] && lv_tick_elaps(failed_since) < FAILED_SHOW_MS) {
+		char text[256];
+		snprintf(text, sizeof(text), tr("btreceiver_choose_failed"), failed_name);
+		lv_obj_set_hidden(title_label, true);
+		lv_obj_set_style_text_color(status_label, status_normal_color, 0);
+		lv_label_set_text(status_label, text);
+	}
+}
+
 static bool leaving;
 
 // The device the mode was last started for from here. A start that ended in
@@ -139,6 +182,51 @@ static void start_if_sender(void) {
 	btreceiver_start();
 }
 
+// Whether the "calling" line is still up: counted into the redraw, so the line
+// goes when its time is over even if nothing else on the page moved.
+static unsigned calling_shown(void) { return calling_name[0] && lv_tick_elaps(calling_since) < CALLING_SHOW_MS ? 1u : 0u; }
+
+// Picks up a choice that failed since the page last looked: the "calling" line
+// gives way to the "did not answer" one. Returns whether that line is up, for
+// the redraw.
+static unsigned failed_check(void) {
+	char mac[BT_MAC_MAX];
+	unsigned failed = bluetooth_receiver_choice_failed(mac, sizeof(mac));
+	if (failed != failed_seen) {
+		failed_seen = failed;
+		snprintf(failed_name, sizeof(failed_name), "%.*s", (int)sizeof(failed_name) - 1, calling_name[0] ? calling_name : mac);
+		failed_since = lv_tick_get();
+		calling_name[0] = '\0';
+	}
+	return failed_name[0] && lv_tick_elaps(failed_since) < FAILED_SHOW_MS ? 1u : 0u;
+}
+
+// While pairing mode runs: a device that has paired since it began ends it,
+// and the receiver moves to that device. Returns the seconds left, for the
+// redraw: the countdown is on screen.
+static int pairing_check(void) {
+	int left = bluetooth_receiver_pairing_left();
+	if (left <= 0) {
+		return 0;
+	}
+	bt_device_t paired[PAIR_SNAPSHOT_MAX];
+	int count = bluetooth_get_paired(paired, PAIR_SNAPSHOT_MAX);
+	for (int i = 0; i < count; i++) {
+		bool known = false;
+		for (int j = 0; j < pair_snapshot_count && !known; j++) {
+			known = strcasecmp(paired[i].mac, pair_snapshot[j]) == 0;
+		}
+		if (!known) {
+			bluetooth_receiver_set_pairing(false);
+			snprintf(calling_name, sizeof(calling_name), "%.*s", (int)sizeof(calling_name) - 1, paired[i].name[0] ? paired[i].name : paired[i].mac);
+			calling_since = lv_tick_get();
+			bluetooth_receiver_choose(paired[i].mac);
+			return 0;
+		}
+	}
+	return left;
+}
+
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	if (lv_screen_active() != btreceiverpage_screen) {
@@ -154,8 +242,8 @@ static void poll_cb(lv_timer_t *timer) {
 	// The metadata has its own counter, bumped by the sender's announcement
 	// rather than by anything here, and it is carried in the receiver's stream
 	// serial: without it a track change on the phone would not redraw the page.
-	unsigned now = btreceiver_serial() + bluetooth_devices_serial() + bluetooth_receiver_stream_serial() +
-				   (st.streaming ? 1u : 0u);
+	int pairing_left = pairing_check();
+	unsigned now = btreceiver_serial() + bluetooth_devices_serial() + bluetooth_receiver_stream_serial() + (st.streaming ? 1u : 0u) + (unsigned)pairing_left * 7u + calling_shown() * 13u + failed_check() * 17u;
 	if (now == last_serial) {
 		return;
 	}
@@ -218,6 +306,71 @@ static void codec_btn_cb(lv_event_t *e) {
 }
 
 // ---------------------------------------------------------------------------
+// Choosing the device
+//
+// The paired phones and computers, the one sending ticked, and pairing mode at
+// the foot of the list. Choosing one drops the stream from the current sender
+// (its link and remote control stay) and calls the chosen one, which is then
+// the one called back the next time this page opens. Pairing happens from here
+// and not from the Bluetooth list: here the A2DP sink is registered, so a
+// computer pairs with this device as a speaker (bluetooth.h).
+
+// One row is pairing mode; the popover shows seven at most.
+#define DEVICE_MENU_MAX 6
+
+static popover_item_t device_items[DEVICE_MENU_MAX + 1];
+static bt_sender_t device_senders[DEVICE_MENU_MAX];
+
+static void device_chosen(void *user) {
+	const bt_sender_t *sender = user;
+	if (!sender || sender->sending) {
+		return;
+	}
+	snprintf(calling_name, sizeof(calling_name), "%s", sender->name);
+	calling_since = lv_tick_get();
+	bluetooth_receiver_choose(sender->mac);
+	last_serial = (unsigned)-1;
+	refresh();
+}
+
+static void pairing_toggled(void *user) {
+	(void)user;
+	bool on = bluetooth_receiver_pairing_left() <= 0;
+	if (on) {
+		bt_device_t paired[PAIR_SNAPSHOT_MAX];
+		int count = bluetooth_get_paired(paired, PAIR_SNAPSHOT_MAX);
+		for (int i = 0; i < count; i++) {
+			snprintf(pair_snapshot[i], sizeof(pair_snapshot[i]), "%.*s", BT_MAC_MAX - 1, paired[i].mac);
+		}
+		pair_snapshot_count = count;
+	}
+	bluetooth_receiver_set_pairing(on);
+	last_serial = (unsigned)-1;
+	refresh();
+}
+
+static void devices_btn_cb(lv_event_t *e) {
+	if (switcher_back_drag_active()) {
+		return;
+	}
+	// Kept in statics: the popover calls back after it has closed, so what it points
+	// at has to still be there.
+	int count = bluetooth_receiver_senders(device_senders, DEVICE_MENU_MAX);
+	for (int i = 0; i < count; i++) {
+		device_items[i].label = device_senders[i].name;
+		device_items[i].action = device_chosen;
+		device_items[i].user = &device_senders[i];
+		device_items[i].checked = device_senders[i].sending;
+	}
+	bool pairing = bluetooth_receiver_pairing_left() > 0;
+	device_items[count].label = tr(pairing ? "btreceiver_pair_stop" : "btreceiver_pair_new");
+	device_items[count].action = pairing_toggled;
+	device_items[count].user = NULL;
+	device_items[count].checked = false;
+	popover_show(lv_event_get_current_target(e), device_items, count + 1);
+}
+
+// ---------------------------------------------------------------------------
 
 static void leave_async(void *user) {
 	(void)user;
@@ -258,6 +411,9 @@ static void loaded_cb(lv_event_t *e) {
 	// Arriving is the switch: there is nothing else this page does, so a toggle
 	// on it would only repeat what opening it already said.
 	started_for[0] = '\0';
+	// A choice that failed on an earlier visit is not news on this one.
+	failed_seen = bluetooth_receiver_choice_failed(NULL, 0);
+	failed_name[0] = '\0';
 	start_if_sender();
 	refresh();
 }
@@ -289,6 +445,22 @@ void btreceiverpage_init(gui_config_t *cfg) {
 	lv_image_set_src(codec_glyph, &icon_change_codec);
 	lv_obj_add_style(codec_glyph, &theme_style_icon, 0);
 	lv_obj_center(codec_glyph);
+
+	// The devices button, beside it: which phone or computer to receive from,
+	// and pairing a new one.
+	lv_obj_t *devices_btn = lv_btn_create(btreceiverpage_screen);
+	lv_obj_set_size(devices_btn, CODEC_BTN_SIZE, CODEC_BTN_SIZE);
+	lv_obj_set_style_bg_opa(devices_btn, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(devices_btn, 0, 0);
+	lv_obj_set_style_shadow_width(devices_btn, 0, 0);
+	lv_obj_set_style_pad_all(devices_btn, 0, 0);
+	lv_obj_align_to(devices_btn, codec_btn, LV_ALIGN_OUT_LEFT_MID, 0, 0);
+	lv_obj_add_event_cb(devices_btn, devices_btn_cb, LV_EVENT_CLICKED, NULL);
+
+	lv_obj_t *devices_glyph = lv_image_create(devices_btn);
+	lv_image_set_src(devices_glyph, &icon_receiver_sources);
+	lv_obj_add_style(devices_glyph, &theme_style_icon, 0);
+	lv_obj_center(devices_glyph);
 
 	// Straight into the flex flow with no alignment of its own: the container
 	// settingsrow_page() builds already centres its children, and an object

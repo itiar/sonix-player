@@ -127,6 +127,7 @@ typedef enum {
 	JOB_VOLUME,	   // arg_int: percent, for AVRCP absolute volume
 	JOB_RX_INFO,   // re-read what a device streaming to this one is sending
 	JOB_RX_CODEC,  // text: the codec to move the incoming stream onto
+	JOB_RX_CHOOSE, // text: the sender to receive from instead of the current one
 	JOB_RX_NUDGE,  // a sender says it is playing and sends nothing: pause, play
 	JOB_MEDIA,	   // text: an AVRCP member to send to that device
 } job_type_t;
@@ -154,6 +155,7 @@ static bool g_enabled;
 static bool g_busy;
 static bool g_scanning;
 static bool g_discoverable; // what the Bluetooth list page asked for, last
+static uint32_t g_rx_pairing_until; // receiver pairing mode ends here (now_ms), 0 when off
 static int g_seen_count;   // device objects bluez held at the last refresh
 static int g_hidden_count; // ...of which nameless and not audio gear
 static bt_state_t g_state = BT_STATE_OFF;
@@ -1154,6 +1156,25 @@ static bool receiver_profile_wanted(void) {
 static bool could_send(const btstack_device_t *dev) {
 	unsigned major = COD_MAJOR(dev->cod);
 	return !dev->audio_sink || major == COD_MAJOR_COMPUTER || major == COD_MAJOR_PHONE;
+}
+
+// Whether this device should answer searches: while the Bluetooth list page is
+// open, and while the receiver is in pairing mode.
+//
+// Pairing for the receiver has to happen from the receiver. A sender reads what
+// this device is from its service records when it pairs, and the A2DP sink
+// record only exists while the receiver is open: a computer paired from the
+// list page keeps "audio source" on file and never offers this device as a
+// speaker -- Windows reads the records at pairing only. Pairing mode makes the
+// receiver visible for a while, with the sink in place, and only then: the
+// rest of the time it accepts the devices it knows and is hidden from the rest.
+static bool pairing_active_locked(void) { return g_rx_pairing_until != 0 && (int32_t)(g_rx_pairing_until - now_ms()) > 0; }
+
+static bool want_visible(void) {
+	pthread_mutex_lock(&lock);
+	bool visible = g_discoverable || (g_receiver_profile && pairing_active_locked());
+	pthread_mutex_unlock(&lock);
+	return visible;
 }
 
 static void sink_in_cmdline(pid_t pid, void *user) {
@@ -2356,10 +2377,7 @@ static bool bring_stack_up(void) {
 	// Whatever the page last asked for, and not a flat false: turning Bluetooth
 	// on from that page brings the stack up while the page is open, and a false
 	// here would leave it invisible on the one screen where it should not be.
-	pthread_mutex_lock(&lock);
-	bool visible = g_discoverable;
-	pthread_mutex_unlock(&lock);
-	btstack_set_discoverable(visible);
+	btstack_set_discoverable(want_visible());
 
 	read_local_name();
 	pthread_mutex_lock(&lock);
@@ -2959,9 +2977,80 @@ void bluetooth_receiver_use_soft_volume(void) {
 	}
 }
 
+int bluetooth_receiver_senders(bt_sender_t *out, int max) {
+	if (!out || max <= 0) {
+		return 0;
+	}
+	btstack_device_t devices[BT_MAX_DEVICES];
+	int count = btstack_devices(devices, BT_MAX_DEVICES);
+	char current[BT_MAC_MAX] = "";
+	btstack_audio_source(current, sizeof(current));
+	char last[BT_MAC_MAX];
+	snprintf(last, sizeof(last), "%s", config_get("wireless", BT_LAST_SOURCE_KEY, ""));
+
+	// The one sending first, then the last one, then the rest as bluez lists
+	// them: the top of the menu is the likeliest choice.
+	int listed = 0;
+	for (int pass = 0; pass < 3 && listed < max; pass++) {
+		for (int i = 0; i < count && listed < max; i++) {
+			const btstack_device_t *d = &devices[i];
+			if (!d->paired || !could_send(d) || sonixlink_bt_is_peer(d->address)) {
+				continue;
+			}
+			bool is_current = current[0] && strcasecmp(d->address, current) == 0;
+			bool is_last = !is_current && last[0] && strcasecmp(d->address, last) == 0;
+			if ((pass == 0) != is_current || (pass == 1) != is_last) {
+				continue;
+			}
+			bt_sender_t *o = &out[listed++];
+			// The precision lets the compiler see that each copy fits.
+			snprintf(o->mac, sizeof(o->mac), "%.*s", (int)sizeof(o->mac) - 1, d->address);
+			snprintf(o->name, sizeof(o->name), "%.*s", (int)sizeof(o->name) - 1, d->name[0] ? d->name : d->address);
+			o->sending = is_current;
+			o->connected = d->connected;
+		}
+	}
+	return listed;
+}
+
 void bluetooth_receiver_nudge(void) {
 	job_t job = {.type = JOB_RX_NUDGE};
 	post_job(&job);
+}
+
+void bluetooth_receiver_choose(const char *mac) {
+	if (!mac || !mac[0]) {
+		return;
+	}
+	job_t job = {.type = JOB_RX_CHOOSE};
+	snprintf(job.text, sizeof(job.text), "%s", mac);
+	post_job(&job);
+}
+
+void bluetooth_receiver_set_pairing(bool on) {
+	pthread_mutex_lock(&lock);
+	g_rx_pairing_until = on && g_receiver_profile ? (now_ms() + BT_RX_PAIRING_SECS * 1000u) | 1u : 0;
+	pthread_mutex_unlock(&lock);
+	fprintf(stderr, "bluetooth: receiver pairing mode %s\n", on ? "on" : "off");
+	job_t job = {.type = JOB_DISCOVERABLE};
+	post_job(&job);
+}
+
+int bluetooth_receiver_pairing_left(void) {
+	pthread_mutex_lock(&lock);
+	bool was_on = g_rx_pairing_until != 0;
+	bool active = pairing_active_locked();
+	int left = active ? (int)((g_rx_pairing_until - now_ms()) / 1000u) + 1 : 0;
+	if (was_on && !active) {
+		g_rx_pairing_until = 0; // ran out: hidden again
+	}
+	pthread_mutex_unlock(&lock);
+	if (was_on && !active) {
+		fprintf(stderr, "bluetooth: receiver pairing mode timed out\n");
+		job_t job = {.type = JOB_DISCOVERABLE};
+		post_job(&job);
+	}
+	return left;
 }
 
 unsigned bluetooth_receiver_stream_serial(void) {
@@ -3215,6 +3304,56 @@ static void invite_sources(void) {
 			}
 		}
 	}
+}
+
+// Moves the receiver onto another sender: the stream of the one sending now is
+// dropped (its link and AVRCP stay, see btstack_disconnect_a2dp_source), and
+// the chosen one is called. If it does not answer, the one dropped is called
+// back, and the page is told (bluetooth_receiver_choice_failed). The worker
+// saves whichever ends up streaming as the one called back next time.
+static unsigned g_rx_choice_failed; // under `lock`: bumped on each failed choice
+static char g_rx_choice_failed_mac[BT_MAC_MAX];
+
+static void do_choose_sender(const char *mac) {
+	if (!mac || !mac[0] || !receiver_profile_wanted()) {
+		return;
+	}
+	char current[BT_MAC_MAX] = "";
+	bool sending = btstack_audio_source(current, sizeof(current));
+	if (sending && strcasecmp(current, mac) == 0) {
+		return; // already the one
+	}
+	char previous[BT_MAC_MAX] = "";
+	if (sending) {
+		snprintf(previous, sizeof(previous), "%s", current);
+		fprintf(stderr, "bluetooth: %s chosen; dropping the stream from %s\n", mac, previous);
+		btstack_disconnect_a2dp_source(previous);
+		// The sink endpoint is free once bluez has torn the transport down.
+		for (int waited = 0; waited < 3000 && btstack_audio_source(current, sizeof(current)); waited += 200) {
+			sleep_ms(200);
+		}
+	}
+	if (call_sender(mac)) {
+		return;
+	}
+	pthread_mutex_lock(&lock);
+	g_rx_choice_failed++;
+	snprintf(g_rx_choice_failed_mac, sizeof(g_rx_choice_failed_mac), "%.*s", (int)sizeof(g_rx_choice_failed_mac) - 1, mac);
+	pthread_mutex_unlock(&lock);
+	if (previous[0]) {
+		fprintf(stderr, "bluetooth: %s did not answer; calling %s back\n", mac, previous);
+		call_sender(previous);
+	}
+}
+
+unsigned bluetooth_receiver_choice_failed(char *mac_out, int mac_size) {
+	pthread_mutex_lock(&lock);
+	unsigned serial = g_rx_choice_failed;
+	if (mac_out && mac_size > 0) {
+		snprintf(mac_out, (size_t)mac_size, "%s", g_rx_choice_failed_mac);
+	}
+	pthread_mutex_unlock(&lock);
+	return serial;
 }
 
 // ---------------------------------------------------------------------------
@@ -3543,6 +3682,9 @@ static void *bluetooth_worker(void *arg) {
 					if (bluealsa_has_sink() != want) {
 						restart_bluealsa(want ? "receiver open" : "receiver closed");
 					}
+					// After the restart, so that a computer pairing in answer finds
+					// the sink record already registered.
+					btstack_set_discoverable(want_visible());
 					// Whether or not the daemon had to be replaced: a page opened
 					// again within moments of closing finds the sink already up,
 					// and the sender still has to be called.
@@ -3554,7 +3696,9 @@ static void *bluetooth_worker(void *arg) {
 			}
 
 			case JOB_DISCOVERABLE:
-				btstack_set_discoverable(job.arg_int != 0);
+				// The list page closing while the receiver is open leaves this
+				// device visible: the two are combined, not the last one obeyed.
+				btstack_set_discoverable(want_visible());
 				break;
 
 			case JOB_SET_NAME: {
@@ -3590,6 +3734,10 @@ static void *bluetooth_worker(void *arg) {
 
 			case JOB_RX_INFO:
 				do_read_receiver();
+				break;
+
+			case JOB_RX_CHOOSE:
+				do_choose_sender(job.text);
 				break;
 
 			case JOB_RX_NUDGE:
@@ -4094,6 +4242,9 @@ void bluetooth_set_receiver_profile(bool on) {
 	pthread_mutex_lock(&lock);
 	bool changed = g_receiver_profile != on;
 	g_receiver_profile = on;
+	if (!on) {
+		g_rx_pairing_until = 0; // pairing mode belongs to the page
+	}
 	pthread_mutex_unlock(&lock);
 	if (changed) {
 		job_t job = {.type = JOB_RECEIVER_PROFILE};

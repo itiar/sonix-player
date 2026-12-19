@@ -289,6 +289,30 @@ void bluetooth_receiver_set_codec(const char *codec);
 // per PCM: bluealsa sets the property afresh on every new one.
 void bluetooth_receiver_use_soft_volume(void);
 
+// A device that could be sending audio to the receiver: a paired phone or
+// computer, or anything else paired with no A2DP sink of its own.
+typedef struct {
+	char mac[BT_MAC_MAX];
+	char name[BT_NAME_MAX];
+	bool sending;	// the one the receiver is playing from now
+	bool connected; // linked, whether or not it is sending
+} bt_sender_t;
+
+// The paired senders, the one sending first and the last one used next. Asks
+// bluez, so it is a round trip: for a menu being opened, not a timer.
+int bluetooth_receiver_senders(bt_sender_t *out, int max);
+
+// Receives from `mac` instead: the current sender's stream is dropped (its link
+// and remote control stay up) and `mac` is called. Once it streams, it is the
+// sender called back the next time the receiver opens; if it does not answer,
+// the dropped sender is called back. On the Bluetooth worker.
+void bluetooth_receiver_choose(const char *mac);
+
+// Counts the choices that failed: the device chosen did not answer, and the
+// one dropped for it was called back. The page compares it with the count it
+// last saw. The address of the last device that failed goes in mac_out.
+unsigned bluetooth_receiver_choice_failed(char *mac_out, int mac_size);
+
 // For a sender that is linked with its stream idle: if its own status says
 // playing, sends it a pause and a play, which makes an app that was already
 // playing when it connected (a video in a browser on Windows) open its audio
@@ -299,6 +323,16 @@ void bluetooth_receiver_nudge(void);
 // Windows does this about half a second after a pause. The mode stays on for
 // it, and Play brings the stream back. The sender's address in mac_out.
 bool bluetooth_receiver_parked(char *mac_out, int mac_size);
+
+// Pairing mode for the receiver: this device is visible to searches, with the
+// A2DP sink in place, for BT_RX_PAIRING_SECS or until turned off. Ends on its
+// own when the receiver closes.
+#define BT_RX_PAIRING_SECS 120
+void bluetooth_receiver_set_pairing(bool on);
+
+// Seconds of pairing mode left, 0 when it is off. Reading it is also what ends
+// a pairing mode that has run out, so the page polls it while open.
+int bluetooth_receiver_pairing_left(void);
 unsigned bluetooth_receiver_stream_serial(void);
 
 // An AVRCP transport command sent to that device: "Play", "Pause", "Next" or

@@ -95,6 +95,7 @@ extern const lv_image_dsc_t icon_wifi_search;
 extern const lv_image_dsc_t icon_bluetooth_search;
 extern const lv_image_dsc_t icon_bluetooth_receiver;
 extern const lv_image_dsc_t icon_change_codec;
+extern const lv_image_dsc_t icon_receiver_sources;
 extern const lv_image_dsc_t icon_bluetooth_connecting;
 extern const lv_image_dsc_t icon_headphones_big;
 extern const lv_image_dsc_t icon_sun;

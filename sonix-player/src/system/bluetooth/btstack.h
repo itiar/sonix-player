@@ -269,6 +269,10 @@ bool btstack_select_codec_dir(const char *address, bool receiving, const char *c
 // scale the samples by the PCM's Volume, false only passes the level on.
 bool btstack_pcm_soft_volume_set(const char *address, bool receiving, bool on);
 
+// DisconnectProfile(A2DP source): the stream a sender keeps to this device,
+// and nothing else -- the link and AVRCP stay up.
+bool btstack_disconnect_a2dp_source(const char *address);
+
 // The PCM's volume word, both channels and their mute bits together. Carried
 // whole across a codec change: the new PCM starts at bluealsa's default and
 // nothing resends what the other end had already set.

@@ -1088,6 +1088,27 @@ bool btstack_connect_a2dp(const char *address, int timeout_ms) {
 	return ok;
 }
 
+// Drops only the audio stream a sender keeps to this device: its AVRCP and the
+// link itself stay, so a phone keeps its remote control and its battery level.
+bool btstack_disconnect_a2dp_source(const char *address) {
+	char path[OBJECT_PATH_MAX];
+	if (!device_path(address, path, sizeof(path))) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	dbus_conn_t *c = conn;
+	pthread_mutex_unlock(&lock);
+	if (!c) {
+		return false;
+	}
+	dbus_writer_t *w = dbus_call_begin(c, BLUEZ_SERVICE, path, BLUEZ_DEVICE_IFACE, "DisconnectProfile", "s");
+	dbus_w_string(w, UUID_A2DP_SOURCE);
+	char err[DBUS_NAME_MAX];
+	bool ok = dbus_call_send(c, CALL_MS, err, sizeof(err));
+	fprintf(stderr, "btstack: DisconnectProfile(A2DP source) on %s -> %s\n", address, ok ? "ok" : (err[0] ? err : "no reply"));
+	return ok;
+}
+
 bool btstack_connect_a2dp_source(const char *address, int timeout_ms) {
 	char path[OBJECT_PATH_MAX];
 	if (!device_path(address, path, sizeof(path))) {

@@ -664,6 +664,12 @@ static void *capture_worker(void *arg) {
 		}
 		guessed = guessed || what == REOPEN_GUESS;
 
+		// The sender is looked up again before every open: the receiver can be
+		// moved to another one (bluetooth_receiver_choose), and an address kept
+		// from the last session would open the stream of a device that has
+		// stopped sending. A false answer keeps the old one (still_there).
+		still_there(mac, sizeof(mac), name, sizeof(name));
+
 		// The first-frame watchdog is armed until it has been wrong three times.
 		// Past that the silence is the sender's, not a stale handle's, and pulling
 		// the PCM every three seconds would only keep it silent.

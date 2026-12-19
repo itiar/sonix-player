@@ -173,6 +173,8 @@ ICONS = [
     ("bluetooth-receiver.svg", "bluetooth_receiver", 36),
     # The receiver page corner button: the codec the phone is sending on.
     ("change_codec_receiver.svg", "change_codec", 34),
+    # Beside it: which phone or computer the receiver plays from.
+    ("receiver-sources.svg", "receiver_sources", 34),
     # Dialog glyphs: a pairing in flight, and "the volume is over there".
     ("bluetooth-connecting.svg", "bluetooth_connecting", 56),
     ("headphones.svg", "headphones_big", 56),
