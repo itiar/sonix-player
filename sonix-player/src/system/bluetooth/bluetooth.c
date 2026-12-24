@@ -24,6 +24,7 @@
 
 #include "src/system/bluetooth/airpods.h"
 #include "src/system/audio/audio.h"
+#include "src/system/bluetooth/btendpoints.h"
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/bluetooth/btreceiver.h"
 #include "src/system/bluetooth/btstack.h"
@@ -1556,9 +1557,51 @@ static bool anonymous_is_audio(const btstack_device_t *dev) {
 	return dev->audio_sink || ((dev->cod >> 8) & 0x1f) == COD_MAJOR_AUDIO;
 }
 
+// Has bluez ask phones and computers for their audio endpoints at every
+// connection instead of trusting the ones it remembers (btendpoints.h). Once
+// per device and disconnection: bluez writes the list again whenever the device
+// connects. Headphones keep theirs, because it does not change and bluez finds
+// the codec last used with them in it.
+//
+// On the worker thread only.
+#define COD_COMPUTER 0x01
+#define COD_PHONE 0x02
+static void drop_remembered_endpoints(void) {
+	static char dropped[BT_MAX_DEVICES][BT_MAC_MAX];
+
+	btstack_device_t devices[BT_MAX_DEVICES];
+	int count = btstack_devices(devices, BT_MAX_DEVICES);
+	for (int i = 0; i < count; i++) {
+		unsigned major = (devices[i].cod >> 8) & 0x1f;
+		if (!devices[i].paired || (major != COD_COMPUTER && major != COD_PHONE)) {
+			continue;
+		}
+		int slot = -1, empty = -1;
+		for (int j = 0; j < BT_MAX_DEVICES; j++) {
+			if (strcasecmp(dropped[j], devices[i].address) == 0) {
+				slot = j;
+			} else if (!dropped[j][0] && empty < 0) {
+				empty = j;
+			}
+		}
+		if (devices[i].connected) {
+			if (slot >= 0) {
+				dropped[slot][0] = '\0';
+			}
+		} else if (slot < 0) {
+			btendpoints_clear(devices[i].address);
+			if (empty >= 0) {
+				copy_field(dropped[empty], sizeof(dropped[empty]), devices[i].address, sizeof(devices[i].address));
+			}
+		}
+	}
+}
+
 // Re-reads everything bluez knows and splits it into the two lists the
 // interface shows.
 static void refresh_devices(void) {
+	drop_remembered_endpoints();
+
 	btstack_device_t devices[BT_MAX_DEVICES];
 	int count = btstack_devices(devices, BT_MAX_DEVICES);
 
@@ -3070,6 +3113,7 @@ static void *bluetooth_worker(void *arg) {
 				name_for(job.mac, name, sizeof(name));
 				fprintf(stderr, "bluetooth: forgetting %s\n", job.mac);
 				btstack_disconnect(job.mac);
+				btendpoints_clear(job.mac);
 				set_op(btstack_remove(job.mac) ? BT_OP_OK : BT_OP_FAILED, name);
 				forget_last_device(job.mac);
 				refresh_devices();

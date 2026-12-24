@@ -7,6 +7,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "src/system/bluetooth/btendpoints.h"
 #include "src/system/bluetooth/dbuslite.h"
 
 #define BLUEZ_SERVICE "org.bluez"
@@ -1099,6 +1100,9 @@ bool btstack_connect_a2dp_source(const char *address, int timeout_ms) {
 	if (!c) {
 		return false;
 	}
+	// A sender is asked for its endpoints, not looked up: a link that came and
+	// went unnoticed may have left the numbers of another system behind.
+	btendpoints_clear(address);
 	dbus_writer_t *w = dbus_call_begin(c, BLUEZ_SERVICE, path, BLUEZ_DEVICE_IFACE, "ConnectProfile", "s");
 	dbus_w_string(w, UUID_A2DP_SOURCE);
 	char err[DBUS_NAME_MAX];
